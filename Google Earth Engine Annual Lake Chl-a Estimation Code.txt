@@ -1,0 +1,482 @@
+// Code written by: Sassan Mohammady
+// Code annotated by: Yihoi Jung, Sassan Mohammady and Adan Auyeung
+
+// PREREQUISITES:
+// This code takes in data from Landsat 5, 7, 8 Collection 2 Tier 1 Raw Scenes
+// This code applies a regression model to develop estimates of natural log transformed Chl-a data within the lake Winnipeg watershed
+// The variable "region" must be loaded in as an asset in GEE.
+// Note: The region is represented as a shapefile of lake boundaries with the 15m inside buffer which is a subset of Lake Winnipeg Watershed of lakes deeper than 2 meters, not including Lake Winnipeg itself.
+
+//-------------------------------------------------------
+// CONFIGURATION PARAMETERS - MODIFY THESE AS NEEDED
+
+var CONFIG = {
+  // Temporal parameters. These define the starting and ending year and month for Landsat imagery collection.
+  startYear: 1984,
+  endYear: 2023,
+  startMonth: 7,    // July
+  endMonth: 10,     // October
+  
+  // Data quality parameters, maxCloudCover is a percentage, pixelScale is the pixel size of Landsat Imagery
+  maxCloudCover: 50,
+  pixelScale: 30,
+  
+  // Export parameters (for what GEE configures to save as files in a Google Drive folder)
+  exportFolder: 'GEE_output',
+  exportPrefix: 'Chla',
+  exportSuffix: '_MissedFieldWork_Lakes'
+};
+
+// An important constant
+var pi = ee.Image(3.141592);
+
+//-------------------------------------------------------
+// SENSOR CONFIGURATION
+// PERIOD 1 (1984-1998): Only Landsat 5 TM
+// PERIOD 2 (1999-2011): Both Landsat 5 TM & Landsat 7 ETM+
+// PERIOD 3 (2012): Only Landsat 7 ETM+
+// PERIOD 4 (2013-2021): Both Landsat 7 ETM+ & Landsat 8 OLI
+// PERIOD 5 (2022-2023): Only Landsat 8 OLI
+
+// The section defines the Landsat sensor sources, their relevant spectral bands (Blue, Green, Red), and operational year ranges to support the chlorophyll-a regression.
+// The code maps each sensor to its Google Earth Engine collection ID, specifies which bands to use for consistent cross-sensor modelling, assigns a sensor-specific atmospheric correction routine, and sets the naming convention for the chlorophyll output.
+// The year ranges reflect each sensor’s operational availability, allowing the analysis to combine TM, ETM+, and OLI imagery into a continuous time series.
+
+var SENSORS = {
+  LANDSAT5: {
+// Collection ID for Landsat 5 TM, Collection 2, Tier 1 Raw scenes
+    collection: 'LANDSAT/LT05/C02/T1',
+    bands: ['B1', 'B2', 'B3'], // specific bands for Landsat 5 TM
+// Name of the sensor-specific correction routine that is called on under SENSOR-SPECIFIC ATMOSPHERIC CORRECTION FUNCTIONS, similar for LANDSAT7 and LANDSAT8 with their respective names
+    correction: 'l5Correction',
+    chlorophyll: 'Chla',
+//The year range to query for Landsat 5, which was its entire lifespan
+    years: [1984, 2011]  // PERIODS 1-2: 1984-2011
+  },
+  LANDSAT7: {
+// Collection ID for Landsat 7 ETM+, Collection 2, Tier 1 Raw scenes
+    collection: 'LANDSAT/LE07/C02/T1',
+    bands: ['B1', 'B2', 'B3'], // specific bands for Landsat 7 ETM+
+    correction: 'l7Correction',
+    chlorophyll: 'Chla',
+    years: [1999, 2021]  // PERIODS 2-4: 1999-2021
+  },
+  LANDSAT8: {
+    collection: 'LANDSAT/LC08/C02/T1',
+    bands: ['B2', 'B3', 'B4'], // specific bands for Landsat 8 OLI
+    correction: 'l8Correction',
+    chlorophyll: 'ChlaOLI',
+    years: [2013, 2023]  // PERIODS 4-5: 2013-2023
+  }
+};
+
+//-------------------------------------------------------
+// ATMOSPHERIC CORRECTION PARAMETERS
+// This section lists the constants needed to correct Landsat imagery for atmospheric effects before running the chlorophyll-a regression model. 
+// Shared parameters such as depolarization factors and ozone optical thickness are applied across all sensors, while sensor-specific values for exo-atmospheric solar irradiance (Esun) and Rayleigh optical thickness are provided for each band set
+// These parameters enable the preprocessing pipeline to standardize reflectance across sensors, ensuring that long-term trends in chlorophyll-a are not biased by differences in instrument calibration.
+// These are standard calibration values and should not be changed if the user intends to use all the Landsat 5, 7 and 8 bands
+var ATMOSPHERIC_PARAMS = {
+  // Depolarization factors (same for all sensors)
+  depolarization: [0.02874, 0.02825, 0.02792],
+  
+  // Ozone optical thickness (same for all sensors)
+  ozone: [0.0087, 0.0309, 0.0167],
+  
+  // Sensor-specific parameters
+  LANDSAT5: {
+    esun: [1958, 1827, 1551],  // Exo-atmospheric solar irradiance
+    rayleigh: [0.162672, 0.084703, 0.046362]  // Rayleigh optical thickness
+  },
+  
+  LANDSAT7: {
+    esun: [1970, 1842, 1547],
+    rayleigh: [0.165452, 0.090387, 0.045797]
+  },
+  
+  LANDSAT8: {
+    esun: [2067, 1893, 1603],
+    rayleigh: [0.165452, 0.088441, 0.047814]
+  }
+};
+
+//-------------------------------------------------------
+// HELPER FUNCTIONS
+
+// This function takes a Landsat image collection and a target year and returns only the satellite images that are wanted for the analysis - filtered by location, time, cloud cover, and then pre-processed (clipped and cloud-masked).
+function filterLandsatCollection(collection, year) {
+  return ee.ImageCollection(collection)
+    .filterBounds(region)
+    .filterMetadata('CLOUD_COVER', "less_than", CONFIG.maxCloudCover)
+    .filter(ee.Filter.calendarRange(CONFIG.startMonth, CONFIG.endMonth, 'month'))
+    .filter(ee.Filter.calendarRange(year, year, 'year'))
+    .map(function(image) { return image.clip(region) })
+    .map(LmaskClouds);
+}
+
+// This function applies an atmospheric correction mapper and then a chlorophyll computation mapper to every image in a collection, returning a collection of chlorophyll images ready for reduction
+function processImageCollection(collection, correctionFunction, chlorophyllFunction) {
+  var correctedData = collection.map(correctionFunction);
+  var chlaCollection = correctedData.map(chlorophyllFunction);
+  return chlaCollection;
+}
+
+// This function checks the configured sensor year ranges and returns the list of sensors that are active for the requested year, allowing the workflow to select appropriate sources through time
+function getAvailableSensors(year) {
+  var available = [];
+  Object.keys(SENSORS).forEach(function(key) {
+    var sensor = SENSORS[key];
+    if (year >= sensor.years[0] && year <= sensor.years[1]) {
+      available.push(key);
+    }
+  });
+  return available;
+}
+
+// This function maps a sensor correction name to the corresponding atmospheric correction function, and will throw an error to the user if the name is unknown
+function getCorrectionFunction(name) {
+  switch(name) {
+    case 'l5Correction': return l5Correction;
+    case 'l7Correction': return l7Correction;
+    case 'l8Correction': return l8Correction;
+    default: throw new Error('Unknown correction function: ' + name);
+  }
+}
+
+// This function maps a chlorophyll model name to the correct implementation for the sensor family, and will throw an error to the user if the name is unknown
+function getChlorophyllFunction(name) {
+  switch(name) {
+    case 'Chla': return Chla;
+    case 'ChlaOLI': return ChlaOLI;
+    default: throw new Error('Unknown chlorophyll function: ' + name);
+  }
+}
+
+//-------------------------------------------------------
+// MAIN PROCESSING LOOP
+
+// MAIN LOOP
+// This loop iterates over all study years, discovers which sensors are available, filters each sensor collection and applies sensor specific atmospheric correction and chlorophyll modeling.
+// It then merges all available sensor outputs for that year, computes per lake statistics, and exports a year specific table to the GEE Console for download to Google Drive or Cloud.
+// There are checks in place to handle empty collections for sensors during inactive periods
+for (var Year = CONFIG.startYear; Year <= CONFIG.endYear; Year++) {
+  
+  var availableSensors = getAvailableSensors(Year);
+  var allChlaCollections = [];
+  
+  // Process each available sensor for this year
+  availableSensors.forEach(function(sensorKey) {
+    var sensor = SENSORS[sensorKey];
+    
+    // Filter the collection of lakes (cloud cover, clip by the region, specific month & year)
+    var filteredCollection = filterLandsatCollection(sensor.collection, Year);
+    
+    print('Number of ' + sensorKey + ' matching images in ' + Year.toString(), 
+          filteredCollection.size());
+    
+    // Apply atmospheric corrections and calculate chlorophyll
+    var correctionFunc = getCorrectionFunction(sensor.correction); // L5, L7, or L8
+    var chlorophyllFunc = getChlorophyllFunction(sensor.chlorophyll); // Chl-a or Chl-a OLI
+    var chlaCollection = processImageCollection(filteredCollection, correctionFunc, chlorophyllFunc);
+    
+    allChlaCollections.push(chlaCollection);
+  });
+  
+  // Check if we have any collections
+  if (allChlaCollections.length === 0) {
+    print('No images found for year ' + Year);
+    continue; // Skip to the next year
+  }
+
+  // Now safe to merge collections
+  var mergedCollection = allChlaCollections.length > 1 ? 
+    allChlaCollections[0].merge(allChlaCollections[1]) : allChlaCollections[0];
+  
+  if (allChlaCollections.length > 2) {
+    for (var i = 2; i < allChlaCollections.length; i++) {
+      mergedCollection = mergedCollection.merge(allChlaCollections[i]);
+    }
+  }
+  
+// Get the mean of the lake Chl-a for each image across the collection
+var MeanMergedCollection = mergedCollection.map(meanChla)
+
+  // Get the median of the means Chl-a across the collection
+var reducedChla = MeanMergedCollection.median();
+
+// Add reducer output to the Features in the collection.
+var MeansOfFeatures = reducedChla.reduceRegions({
+  collection: region,
+  reducer: ee.Reducer.mean(),
+  scale: CONFIG.pixelScale,
+});
+
+  // Remove the content of .geo column (the geometry) for export
+  var featureCollection = MeansOfFeatures.map(function(feat){
+    var nullfeat = ee.Feature(null);
+    return nullfeat.copyProperties(feat);
+  });
+
+  // Export the featureCollection (table) as a CSV file to your Google Drive account
+  Export.table.toDrive({
+    collection: featureCollection,
+    description: CONFIG.exportPrefix + Year + CONFIG.exportSuffix,
+    folder: CONFIG.exportFolder,
+    fileFormat: 'CSV'
+  });
+}
+
+//-------------------------------------------------------
+// ATMOSPHERIC CORRECTION HELPER FUNCTIONS
+
+// This function calculates solar geometry parameters (elevation, azimuth, and zenith angles) from image metadata with defaults when missing, then computes cosine terms used in radiative transfer step
+function calculateSolarGeometry(img) {
+  // Get metadata values with null handling using ee.Algorithms.If
+  var sunEl = ee.Image.constant(
+    ee.Algorithms.If(
+      ee.Algorithms.IsEqual(img.get('SUN_ELEVATION'), null),
+      45, // Default sun elevation if missing
+      img.get('SUN_ELEVATION')
+    )
+  );
+  
+  var sunAz = ee.Image.constant(
+    ee.Algorithms.If(
+      ee.Algorithms.IsEqual(img.get('SUN_AZIMUTH'), null),
+      180, // Default sun azimuth if missing
+      img.get('SUN_AZIMUTH')
+    )
+  );
+  
+  var sunZe = ee.Image(90).subtract(sunEl);
+  var sunZeScat = ee.Image(180).subtract(sunZe);
+  
+  return {
+    elevation: sunEl,
+    azimuth: sunAz,
+    zenith: sunZe,
+    cosZenith: sunZe.multiply(pi.divide(ee.Image.constant(180))).cos(),
+    cosScatter: sunZeScat.multiply(pi.divide(ee.Image.constant(180))).cos()
+  };
+}
+
+// This function converts Digital Numbers (DNs) to radiance using sensor-specific bands from image metadata, which builds a multi band radiance image for the selected bands
+// Essentially converting the raw sensor measurements (pixels) into radiance measurements (energy)
+function convertToRadiance(img, bands) {
+  var radMult = bands.map(function(band) {
+    return ee.Image.constant(
+      ee.Algorithms.If(
+        ee.Algorithms.IsEqual(img.get('RADIANCE_MULT_BAND_' + band.substring(1)), null),
+        1.0, // Default multiplier if missing
+        img.get('RADIANCE_MULT_BAND_' + band.substring(1))
+      )
+    );
+  });
+  
+  var radAdd = bands.map(function(band) {
+    return ee.Image.constant(
+      ee.Algorithms.If(
+        ee.Algorithms.IsEqual(img.get('RADIANCE_ADD_BAND_' + band.substring(1)), null),
+        0.0, // Default offset if missing
+        img.get('RADIANCE_ADD_BAND_' + band.substring(1))
+      )
+    );
+  });
+  
+  // Create multi-band images
+  var multImage = radMult[0];
+  var addImage = radAdd[0];
+  
+  for (var i = 1; i < radMult.length; i++) {
+    multImage = multImage.addBands(radMult[i]);
+    addImage = addImage.addBands(radAdd[i]);
+  }
+  
+  var imgArray = img.select(bands);
+  return imgArray.multiply(multImage).add(addImage);
+}
+
+// This function calculates atmospheric parameters by assembling per band constants for solar irradiance, depolarization, Rayleigh optical thickness and ozone optical thickness
+// It then computes derived quantities of like Rayleigh phase functions which are required for the next function for path radiance correction
+function calculateAtmosphericParams(solarGeom, sensorParams) {
+  // Create multi-band images for atmospheric parameters
+
+  // Exo-atmospheric solar irradiance values (amount of solar energy @ top of Earth's atmosphere across bands)
+  var esun = ee.Image.constant(sensorParams.esun[0])
+    .addBands(ee.Image.constant(sensorParams.esun[1]))
+    .addBands(ee.Image.constant(sensorParams.esun[2]));
+
+  // Depolarization -> multiband image from the depolarization array
+  var dp = ee.Image.constant(ATMOSPHERIC_PARAMS.depolarization[0])
+    .addBands(ee.Image.constant(ATMOSPHERIC_PARAMS.depolarization[1]))
+    .addBands(ee.Image.constant(ATMOSPHERIC_PARAMS.depolarization[2]));
+  
+  // Transmittance Rayleigh - multiband image with the Rayleigh optical thickness values
+  var tr = ee.Image.constant(sensorParams.rayleigh[0])
+    .addBands(ee.Image.constant(sensorParams.rayleigh[1]))
+    .addBands(ee.Image.constant(sensorParams.rayleigh[2]));
+
+  // Ozone optical thickness
+  var tOz = ee.Image.constant(ATMOSPHERIC_PARAMS.ozone[0])
+    .addBands(ee.Image.constant(ATMOSPHERIC_PARAMS.ozone[1]))
+    .addBands(ee.Image.constant(ATMOSPHERIC_PARAMS.ozone[2]));
+  
+  // Standard depolarization standardization
+  var yVar = dp.divide(ee.Image(2).subtract(dp));
+  
+  // Calculate Rayleigh phase function - angular distribution of scattered light!
+  var pRay = ee.Image(0.75)
+    .multiply((ee.Image(1).subtract(yVar))
+    .divide((ee.Image(1).add(ee.Image(2).multiply(yVar)))))
+    .multiply(ee.Image(1).add((solarGeom.cosScatter).pow(2)))
+    .add((ee.Image(3).multiply(yVar))
+    .divide(ee.Image(1).add(ee.Image(2).multiply(yVar))));
+  
+  return {
+    esun: esun,
+    depolarization: dp,
+    rayleigh: tr,
+    ozone: tOz,
+    yVar: yVar,
+    phaseFunction: pRay
+  };
+}
+
+// This function calculates atmospheric correction through ozone transmission paths, estimates Rayleigh path radiance and subtracts it from a sensor radiance and finally converts the result into a corrected Rayleigh reflectance utilizing solar geometry and Earth Sun distance
+function applyAtmosphericCorrection(ltoa, solarGeom, atmParams, earthSunDist) {
+
+  // Ozone transmission - tOzUp is ozone for light traveling upward, and vice versa for tOzDown
+  var tOzUp = (ee.Image(-1).multiply(atmParams.ozone)).exp();
+  var tOzDown = ((ee.Image(-1).multiply(atmParams.ozone))
+    .divide(solarGeom.cosZenith)).exp();
+  
+  // Rayleigh path radiance
+  var rRay = ((atmParams.esun.float()).multiply(solarGeom.cosZenith).multiply(atmParams.phaseFunction))
+    .divide(pi.multiply(ee.Image(4)).multiply(solarGeom.cosZenith.add(ee.Image(1))))
+    .multiply(ee.Image(1)
+      .subtract((ee.Image(-1)
+      .multiply(atmParams.rayleigh)
+      .multiply(ee.Image(1)
+      .add(ee.Image(1)
+      .divide(solarGeom.cosZenith))))
+      .exp()))
+    .multiply(tOzDown).multiply(tOzUp);
+  
+  // Rayleigh corrected radiance
+  var lrc = ltoa.subtract(rRay);
+  
+  // Rayleigh corrected reflectance
+  var prc = lrc.multiply(pi)
+    .multiply(earthSunDist.pow(2))
+    .divide(atmParams.esun.multiply(solarGeom.cosZenith));
+  
+  return prc;
+}
+
+// The generic atmospheric correction function does a full scale correction sequence for a given image and sensor key
+// It utilizes the sensor’s parameters, computes solar geometry and Earth Sun distance, converts to radiance, calculates atmospheric parameters and applies atmospheric correction and gives the final image
+function genericAtmosphericCorrection(img, bands, sensorKey) {
+  
+  // Get sensor-specific parameters
+  var sensorParams = ATMOSPHERIC_PARAMS[sensorKey];
+  
+  // Calculate solar geometry
+  var solarGeom = calculateSolarGeometry(img);
+  
+  // Earth-Sun distance with null check
+  var earthSunDist = ee.Image.constant(
+    ee.Algorithms.If(
+      ee.Algorithms.IsEqual(img.get('EARTH_SUN_DISTANCE'), null),
+      1.0, // Default Earth-Sun distance if missing
+      img.get('EARTH_SUN_DISTANCE')
+    )
+  );
+  
+  // Convert to radiance
+  var ltoa = convertToRadiance(img, bands);
+  
+  // Calculate atmospheric parameters
+  var atmParams = calculateAtmosphericParams(solarGeom, sensorParams);
+  
+  // Apply atmospheric correction
+  var rrs = applyAtmosphericCorrection(ltoa, solarGeom, atmParams, earthSunDist);
+  
+  return rrs.set('system:time_start', img.get('system:time_start'));
+}
+
+//-------------------------------------------------------
+// SENSOR-SPECIFIC ATMOSPHERIC CORRECTION FUNCTIONS
+
+// Landsat 5 TM atmospheric correction
+function l5Correction(img) {
+  return genericAtmosphericCorrection(img, ['B1', 'B2', 'B3'], 'LANDSAT5');
+}
+
+// Landsat 7 ETM+ atmospheric correction
+function l7Correction(img) {
+  return genericAtmosphericCorrection(img, ['B1', 'B2', 'B3'], 'LANDSAT7');
+}
+
+// Landsat 8 OLI atmospheric correction
+function l8Correction(img) {
+  return genericAtmosphericCorrection(img, ['B2', 'B3', 'B4'], 'LANDSAT8');
+}
+ 
+// CLOUD MASKING FUNCTIONS
+
+// The LmaskClouds function uses the Quality Assessment band and removes all land and cloud values, leaving just water pixels
+function LmaskClouds(image) {
+
+  // Quality Assessment
+  var qa = image.select('QA_PIXEL');
+
+  // This function extracts specific bits from the QA band
+  var bitwiseExtract = function(input, fromBit, toBit) {
+    var maskSize = ee.Number(1).add(toBit).subtract(fromBit)
+    var mask = ee.Number(1).leftShift(maskSize).subtract(1)
+    return input.rightShift(fromBit).bitwiseAnd(mask)
+  }
+
+  // Get the clear sky bit (7), 1 = clear
+  var clearBitMask = bitwiseExtract(qa, 7, 7).eq(1)
+  var mask=clearBitMask
+
+  // Apply the mask to remove cloudy pixels
+  return image.updateMask(mask);
+
+}
+
+// CHLOROPHYLL CALCULATION FUNCTIONS
+
+// This function gets the mean Chl-a by region (i.e. mean of lake surface area Chl-a)  
+function meanChla(image) {
+  var reducedImage = image.reduceRegions({
+    collection: region,
+    reducer: ee.Reducer.mean(),
+    scale: CONFIG.pixelScale,
+  });
+  return image.set('system:time_start',image.get('system:time_start'));
+}
+
+// Chl-a for Landsat 5/7 TM/ETM+ by computing the band ratios using Blue, Green, and Red (Bands B1, B2, B3) and returns the modeled image with the source time stamp
+function Chla(img){
+    var numerator_coll = img.select('B1').subtract(img.select('B3'))
+    var denominator_coll = img.select('B2')
+    var x = (numerator_coll.divide(denominator_coll));
+    var lnChla = ee.Image(4.879).add(ee.Image(-4.58).multiply(x));
+    var Chla_coll= lnChla;
+    return(Chla_coll.set('system:time_start',img.get('system:time_start')))
+}
+
+ 
+// Chl-a for Landsat 8 OLI by computing the corresponding band ratios using OLI Blue, Green, and Red (Bands B2, B3, B4) and returns the modeled image with the source time stamp
+function ChlaOLI(img){
+    var numerator_coll = img.select('B2').subtract(img.select('B4'))
+    var denominator_coll = img.select('B3')
+    var x = (numerator_coll.divide(denominator_coll));
+
+    // Linear equation with band ratios
+    var linChla = ee.Image(4.879).add(ee.Image(-4.58).multiply(x));
+    var Chla_coll= linChla;
+    return(Chla_coll.set('system:time_start',img.get('system:time_start')))
+}
